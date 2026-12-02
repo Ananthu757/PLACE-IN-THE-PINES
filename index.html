@@ -1423,6 +1423,13 @@
       }
     }
 
+    // ---- Flipped & stuck on back/side = run over ----
+    const normAng = Math.atan2(Math.sin(bike.angle), Math.cos(bike.angle));
+    if (game.spawnGraceTimer <= 0 && bike.grounded && Math.abs(normAng) > 1.7) {
+      game.flipTimer = (game.flipTimer || 0) + dt;
+      if (game.flipTimer > 0.6) { triggerGameOver('DRIVER DOWN', 'You flipped the enduro on the pine ridge.'); return; }
+    } else game.flipTimer = 0;
+
     // ---- Out-of-fuel stall ----
     if (game.fuel <= 0) {
       if (Math.abs(bike.vx) < 28 && bike.grounded) {
@@ -1491,7 +1498,7 @@
 
   function updateAtmosphere(dt) {
     // Advance time-of-day smoothly as player rides (or slowly on title screen)
-    const cycleSpeed = game.mode === 'playing' ? (0.012 + Math.abs(bike.vx) * 0.000035) : 0.018;
+    const cycleSpeed = game.mode === 'playing' ? (0.045 + Math.abs(bike.vx) * 0.00006) : 0.03;
     game.moodBlend += cycleSpeed * dt;
     if (game.moodBlend >= 1) {
       game.moodBlend -= 1;
@@ -1659,7 +1666,7 @@
 
       ctx.fillStyle = `rgba(245, 249, 255, ${mood.moonAlpha.toFixed(3)})`;
       ctx.beginPath();
-      ctx.arc(mx, my, 26, 0, Math.PI * 2);
+      ctx.arc(mx, my, 34, 0, Math.PI * 2);
       ctx.fill();
 
       // Subtle lunar craters
@@ -1674,7 +1681,10 @@
     drawParallaxRidge(0.06, h * 0.56, 95, 0.0022, mood.farRidge);
     drawAtmosphericMist(h * 0.58, mood.fogColor, mood.fogAlpha * 0.75);
 
+    drawParallaxPineLayer(0.09, h * 0.62, 52, 52, mood.farRidge, true);
+    drawAtmosphericMist(h * 0.64, mood.fogColor, mood.fogAlpha * 0.6);
     drawParallaxRidge(0.15, h * 0.65, 78, 0.0034, mood.midRidge);
+    drawParallaxPineLayer(0.19, h * 0.70, 84, 84, mood.midRidge, true);
     // Mid-distance 3D layered pine silhouettes
     drawParallaxPineLayer(0.26, h * 0.73, 72, 95, mood.nearPines, true);
     drawAtmosphericMist(h * 0.72, mood.fogColor, mood.fogAlpha);
@@ -1711,7 +1721,26 @@
     ctx.restore();
 
     // 7. Fast Foreground Blurred Pine Trunks & Branches (3D Depth Framing)
+    ctx.save(); ctx.filter = 'blur(3px)';
     drawForegroundDepthPines(mood.fgPines);
+    ctx.restore();
+    if (mood.sunYRatio < 0.85) {   // volumetric light shafts through the pines
+      const sx = viewW * mood.sunXRatio, sy = viewH * mood.sunYRatio;
+      ctx.save(); ctx.globalCompositeOperation = 'screen';
+      for (let i = 0; i < 5; i++) {
+        const a = Math.PI * (0.62 + i * 0.07) + Math.sin(performance.now() * 0.0003 + i) * 0.02;
+        const g = ctx.createLinearGradient(sx, sy, sx + Math.cos(a) * 700, sy + Math.sin(a) * 700);
+        g.addColorStop(0, rgbStr(mood.sunColor, 0.16)); g.addColorStop(1, rgbStr(mood.sunColor, 0));
+        ctx.fillStyle = g; ctx.beginPath(); ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + Math.cos(a - 0.035) * 800, sy + Math.sin(a - 0.035) * 800);
+        ctx.lineTo(sx + Math.cos(a + 0.035) * 800, sy + Math.sin(a + 0.035) * 800);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    const vg = ctx.createRadialGradient(viewW / 2, viewH / 2, viewH * 0.45, viewW / 2, viewH / 2, viewW * 0.75);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.5)');
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, viewW, viewH);
 
     // 8. Rain & Weather Overlay
     if (game.rainIntensity > 0.02) {
