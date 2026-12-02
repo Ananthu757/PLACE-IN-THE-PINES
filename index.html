@@ -913,36 +913,27 @@
   // 4. PROCEDURAL HILL TERRAIN GENERATOR
   // --------------------------------------------------------------------------
   function getTerrainHeight(x) {
-    // Smooth starting flat-ish runway for the first 350px
-    if (x < 220) {
-      return 0;
-    }
+    // Flat starting runway
+    if (x < 220) return 0;
     const dist = x - 220;
-    // Progressive difficulty scaling with distance
-    const difficulty = Math.min(2.35, 0.65 + dist / 14000);
-    const rampIn = Math.min(1, dist / 600);
+    // Progressive but climbable difficulty (max slope ~39deg late-game)
+    const difficulty = Math.min(1.45, 0.6 + dist / 26000);
+    const rampIn = Math.min(1, dist / 700);
 
-    const h1 = Math.sin(dist * 0.0032) * 85 * difficulty;
-    const h2 = Math.sin(dist * 0.0078 + 1.2) * 42 * difficulty;
-    const h3 = Math.sin(dist * 0.0165 + 2.7) * 16 * Math.min(1.5, difficulty);
-    // Occasional steep crest / jump lip
-    const crest = Math.pow(Math.max(0, Math.sin(dist * 0.0021 - 0.5)), 3) * 115 * difficulty;
+    const h1 = Math.sin(dist * 0.0030) * 95 * difficulty;
+    const h2 = Math.sin(dist * 0.0071 + 1.2) * 30 * difficulty;
+    const h3 = Math.sin(dist * 0.0150 + 2.7) * 8 * difficulty;
+    const crest = Math.pow(Math.max(0, Math.sin(dist * 0.0021 - 0.5)), 3) * 85 * difficulty;
 
     return -(h1 + h2 + h3 + crest) * rampIn;
   }
 
+  // Normal points UP out of the ground (ny < 0 on flat ground, screen y is down)
   function getTerrainNormal(x) {
-    const eps = 4;
-    const hL = getTerrainHeight(x - eps);
-    const hR = getTerrainHeight(x + eps);
-    const dx = eps * 2;
-    const dy = hR - hL;
-    const len = Math.hypot(dx, dy);
-    return {
-      nx: -dy / len,
-      ny: dx / len,
-      slopeAngle: Math.atan2(dy, dx)
-    };
+    const eps = 3;
+    const dy = getTerrainHeight(x + eps) - getTerrainHeight(x - eps);
+    const len = Math.hypot(eps * 2, dy);
+    return { nx: dy / len, ny: -(eps * 2) / len, slopeAngle: Math.atan2(dy, eps * 2) };
   }
 
   // --------------------------------------------------------------------------
@@ -1048,7 +1039,7 @@
     vx: 0,
     vy: 0,
     angle: 0,
-    angularVel: 0,
+    w: 0,
     wheelBase: 76,
     wheelRadius: 21,
     rearCompression: 0,
@@ -1066,12 +1057,12 @@
   function getBikeStats() {
     const u = saveData.upgrades;
     return {
-      maxSpeed: 540 + (u.engine - 1) * 44,
-      accelForce: 840 + (u.engine - 1) * 68,
-      airTorque: 4.5 + (u.suspension - 1) * 0.20,
-      springK: 34 + (u.suspension - 1) * 2.4,
-      damperC: 5.2 + (u.suspension - 1) * 0.35,
-      grip: 0.85 + (u.tires - 1) * 0.016,
+      maxSpeed: 520 + (u.engine - 1) * 40,
+      engineAccel: 620 + (u.engine - 1) * 55,
+      airTorque: 9 + (u.suspension - 1) * 0.35,
+      springK: 46 + (u.suspension - 1) * 3.5,
+      damperC: 7 + (u.suspension - 1) * 0.35,
+      grip: 1.0 + (u.tires - 1) * 0.06,
       maxFuel: 100 + (u.fuel - 1) * 16,
       fuelDrainRate: 3.1
     };
@@ -1092,11 +1083,11 @@
     // Place wheels resting cleanly right on top of the flat starting runway (y = 0)
     // Wheel hub is 18px below chassis center + 21px wheel radius = 39px total height
     bike.x = 120;
-    bike.y = getTerrainHeight(120) - (18 + bike.wheelRadius);
+    bike.y = getTerrainHeight(120) - 30;
     bike.vx = 0;
     bike.vy = 0;
     bike.angle = 0;
-    bike.angularVel = 0;
+    bike.w = 0;
     bike.rearCompression = 0;
     bike.frontCompression = 0;
     bike.rearWheelSpin = 0;
@@ -1115,7 +1106,7 @@
     game.particles = [];
     game.floatingTexts = [];
     game.nextPickupX = 460;
-    game.nextFuelX = 1400;
+    game.nextFuelX = 2600;
 
     populateWorldAhead(bike.x + 2500);
     updateHUD();
@@ -1132,7 +1123,7 @@
         const px = game.nextPickupX + i * spacing;
         const groundY = getTerrainHeight(px);
         const arcOffset = isJumpArc ? Math.sin((i / (count - 1)) * Math.PI) * 58 : 0;
-        const value = px > 8000 ? 100 : (px > 3500 ? 50 : 25);
+        const value = px > 8000 ? 50 : (px > 3500 ? 25 : 10);
         game.pickups.push({
           type: 'coin',
           x: px,
@@ -1156,8 +1147,8 @@
         bobPhase: 0
       });
       // Fuel cans gradually space out slightly further as distance grows
-      const extraSpacing = Math.min(750, fx * 0.03);
-      game.nextFuelX += 1550 + extraSpacing;
+      const extraSpacing = Math.min(1800, fx * 0.04);
+      game.nextFuelX += 3600 + extraSpacing;
     }
   }
 
@@ -1206,260 +1197,233 @@
   // --------------------------------------------------------------------------
   // 6. PHYSICS STEP & COLLISION DETECTION
   // --------------------------------------------------------------------------
+
+  const GRAVITY = 820;
+  const BIKE_INERTIA = 2200;
+  const WHEEL_TRAVEL = 18;
+
+  function applyContact(lx, ly, radius, prm, acc, stats, inp, hasFuel) {
+    const cosA = Math.cos(bike.angle), sinA = Math.sin(bike.angle);
+    const px = bike.x + cosA * lx - sinA * ly;
+    const py = bike.y + sinA * lx + cosA * ly;
+
+    // Find ground contact: tangent-plane distance from the circle centre
+    let n = getTerrainNormal(px);
+    const cx = px - n.nx * radius;
+    const gy = getTerrainHeight(cx);
+    n = getTerrainNormal(cx);
+    const d = (px - cx) * n.nx + (py - gy) * n.ny;   // >0 means above the ground
+    const pen = radius - d;
+    if (pen <= 0) return { pen: 0, N: 0, vt: 0 };
+
+    // Contact point (foot of perpendicular on the terrain line)
+    const cpx = px - n.nx * d;
+    const cpy = py - n.ny * d;
+    const rx = cpx - bike.x, ry = cpy - bike.y;
+
+    // Velocity of the contact point
+    const vx = bike.vx - bike.w * ry;
+    const vy = bike.vy + bike.w * rx;
+    const vn = vx * n.nx + vy * n.ny;
+    const tx = -n.ny, ty = n.nx;
+    const vt = vx * tx + vy * ty;
+
+    // Spring + damper (soft travel, then stiff bump-stop)
+    let F = prm.k * Math.min(pen, prm.travel) - prm.c * vn;
+    if (pen > prm.travel) F += prm.kBottom * (pen - prm.travel);
+    F = Math.max(0, Math.min(F, 7000));
+
+    // Tangential (traction) force, limited by friction cone
+    let Ft = 0;
+    if (prm.isWheel) {
+      if (prm.isRear && inp.gas && hasFuel) {
+        const fade = Math.max(0, 1 - Math.max(0, vt) / stats.maxSpeed);
+        Ft += stats.engineAccel * (0.25 + 0.75 * fade);
+      }
+      if (inp.brake) {
+        if (vt > 12) Ft -= prm.brake;
+        else if (vt < -12) Ft += prm.brake;
+        else if (prm.isRear) Ft -= 260;             // gentle reverse once stopped
+        else Ft -= vt * 8;
+      }
+      Ft -= vt * 0.12;                              // rolling resistance
+    } else {
+      Ft = -Math.max(-1, Math.min(1, vt / 30)) * 0.9 * F;   // body sliding friction
+    }
+    const maxT = prm.mu * F;
+    Ft = Math.max(-maxT, Math.min(maxT, Ft));
+
+    const fx = n.nx * F + tx * Ft;
+    const fy = n.ny * F + ty * Ft;
+    acc.ax += fx; acc.ay += fy;
+    acc.torque += rx * fy - ry * fx;
+    return { pen, N: F, vt };
+  }
+
+  function physicsStep(dt, inp, stats, fuelRef) {
+    const sub = 6, sd = dt / sub;
+    const halfWB = bike.wheelBase * 0.5;
+    let rearPenV = 0, frontPenV = 0, rearVt = 0, frontVt = 0;
+    let rearHit = false, frontHit = false;
+
+    for (let s = 0; s < sub; s++) {
+      const acc = { ax: 0, ay: GRAVITY, torque: 0 };
+      const hasFuel = fuelRef.fuel > 0;
+
+      const wheelP = (rear) => ({
+        k: stats.springK, c: stats.damperC, kBottom: 520, travel: WHEEL_TRAVEL,
+        mu: stats.grip, isWheel: true, isRear: rear, brake: rear ? 620 : 420
+      });
+      const bodyP = { k: 0, c: 14, kBottom: 900, travel: 0, mu: 1, isWheel: false };
+
+      const rr = applyContact(-halfWB, 18, bike.wheelRadius, wheelP(true), acc, stats, inp, hasFuel);
+      const ff = applyContact( halfWB, 18, bike.wheelRadius, wheelP(false), acc, stats, inp, hasFuel);
+      applyContact(-46, -12, 0, bodyP, acc, stats, inp, hasFuel);   // tail
+      applyContact( 38, -24, 0, bodyP, acc, stats, inp, hasFuel);   // headlight
+      applyContact(-18, -26, 0, bodyP, acc, stats, inp, hasFuel);   // rider's back
+
+      rearHit = rr.pen > 0; frontHit = ff.pen > 0;
+      rearPenV = Math.max(rearPenV, rr.pen); frontPenV = Math.max(frontPenV, ff.pen);
+      if (rearHit) rearVt = rr.vt;
+      if (frontHit) frontVt = ff.vt;
+      bike.grounded = rearHit || frontHit;
+
+      // Air drag (tiny) + fuel
+      acc.ax -= bike.vx * Math.abs(bike.vx) * 0.00018;
+      if (hasFuel) fuelRef.fuel = Math.max(0, fuelRef.fuel - stats.fuelDrainRate * ((inp.gas || inp.brake) ? 1.2 : 0.6) * sd);
+
+      // Pilot weight-shift: mid-air flips, and recovering from a wheelie
+      let extraAlpha = 0;
+      if (!bike.grounded) {
+        if (inp.gas && hasFuel) extraAlpha -= stats.airTorque;
+        if (inp.brake)          extraAlpha += stats.airTorque;
+      } else if (rearHit && !frontHit && inp.brake) {
+        extraAlpha += 5;
+      }
+
+      // Integrate (semi-implicit Euler)
+      bike.vx += acc.ax * sd;
+      bike.vy += acc.ay * sd;
+      bike.w  += (acc.torque / BIKE_INERTIA + extraAlpha) * sd;
+      bike.w  *= (1 - (bike.grounded ? 0.8 : 0.35) * sd);
+      bike.w   = Math.max(-7, Math.min(7, bike.w));
+      bike.x += bike.vx * sd;
+      bike.y += bike.vy * sd;
+      bike.angle += bike.w * sd;
+
+      // Air-time / flip bookkeeping
+      if (!bike.grounded) { bike.airTime += sd; bike.airRotationAccum += bike.w * sd; }
+      else if (bike._landed === undefined) bike._landed = false;
+    }
+    return { rearPenV, frontPenV, rearVt, frontVt, rearHit, frontHit };
+  }
+
   function stepPhysics(rawDt) {
     const dt = Math.min(rawDt, 0.033);
     const stats = getBikeStats();
 
-    // Update Time-of-Day & Weather progression
     updateAtmosphere(dt);
 
     if (game.mode !== 'playing') {
-      // Gentle idle animation on title screen
       if (game.mode === 'title') {
         bike.x += 95 * dt;
         const groundY = getTerrainHeight(bike.x);
         const norm = getTerrainNormal(bike.x);
-        bike.y = groundY - (18 + bike.wheelRadius);
+        bike.y = groundY - 30;
         bike.angle = lerp(bike.angle, norm.slopeAngle, 8 * dt);
         bike.rearWheelSpin += 5 * dt;
         bike.frontWheelSpin += 5 * dt;
+        bike.rearCompression = 9;
+        bike.frontCompression = 9;
         game.cameraX = bike.x + viewW * 0.18;
         game.cameraY = bike.y - viewH * 0.08;
-        if (Math.random() < 0.25) {
-          spawnExhaustSmoke(bike.x - 36, bike.y - 6, bike.angle);
-        }
+        if (Math.random() < 0.25) spawnExhaustSmoke(bike.x - 36, bike.y - 6, bike.angle);
       }
       updateParticles(dt);
       return;
     }
 
-    if (game.spawnGraceTimer > 0) {
-      game.spawnGraceTimer = Math.max(0, game.spawnGraceTimer - dt);
+    if (game.spawnGraceTimer > 0) game.spawnGraceTimer = Math.max(0, game.spawnGraceTimer - dt);
+
+    // ---- Rigid-body physics (spring-damper wheels, traction-limited drive) ----
+    const wasGrounded = bike.grounded;
+    const fuelRef = { fuel: game.fuel };
+    const res = physicsStep(dt, input, stats, fuelRef);
+    game.fuel = fuelRef.fuel;
+    const hasFuel = game.fuel > 0;
+
+    // Landing: award flips / big air
+    if (bike.grounded && bike.airTime > 0) {
+      if (bike.airTime > 0.38) {
+        const fullFlips = Math.floor(Math.abs(bike.airRotationAccum) / (Math.PI * 1.72));
+        if (fullFlips >= 1) {
+          const isBackflip = bike.airRotationAccum < 0;
+          const bonus = fullFlips * 250;
+          game.runCash += bonus;
+          saveData.cash += bonus;
+          persistSave();
+          sound.playStunt();
+          addFloatingText(bike.x, bike.y - 75,
+            `${isBackflip ? 'BACKFLIP' : 'FRONTFLIP'}${fullFlips > 1 ? ' x' + fullFlips : ''}! +$${bonus}`, '#34d399');
+        } else if (bike.airTime > 1.15) {
+          game.runCash += 100;
+          saveData.cash += 100;
+          persistSave();
+          sound.playCoin();
+          addFloatingText(bike.x, bike.y - 70, 'BIG AIR! +$100', '#60a5fa');
+        }
+      }
+      bike.airTime = 0;
+      bike.airRotationAccum = 0;
+    }
+    if (bike.grounded) { bike.airTime = 0; if (!wasGrounded) bike.airRotationAccum = 0; }
+
+    // Visual suspension compression + wheel spin
+    const cr = Math.min(16, res.rearPenV), cf = Math.min(16, res.frontPenV);
+    bike.rearCompression = lerp(bike.rearCompression, cr, Math.min(1, 25 * dt));
+    bike.frontCompression = lerp(bike.frontCompression, cf, Math.min(1, 25 * dt));
+
+    if (res.rearHit) {
+      let spin = res.rearVt / bike.wheelRadius;
+      if (input.gas && hasFuel) spin = Math.max(spin, 18);       // wheelspin under power
+      if (input.brake) spin *= 0.35;
+      bike.rearWheelSpin += spin * dt;
+    } else {
+      bike.rearWheelSpin += (input.gas && hasFuel ? 26 : 8) * dt;
+    }
+    if (res.frontHit) bike.frontWheelSpin += (input.brake ? res.frontVt * 0.35 : res.frontVt) / bike.wheelRadius * dt;
+    else bike.frontWheelSpin += 8 * dt;
+
+    // Dirt spray from the rear tyre
+    if (res.rearHit && input.gas && hasFuel && Math.random() < 0.5) {
+      const rx = bike.x - Math.cos(bike.angle) * 38 - Math.sin(bike.angle) * 18;
+      spawnDirtParticle(rx, getTerrainHeight(rx) - 2, -(60 + Math.random() * 90), -40 - Math.random() * 70, '#6b533b', 3.2);
     }
 
-    // Sub-step physics 4 times per frame for rock-solid, jitter-free 2-wheel suspension
-    const subSteps = 4;
-    const subDt = dt / subSteps;
+    // Rider leans with controls
+    const leanTarget = input.brake ? 0.2 : (input.gas ? -0.14 : 0);
+    bike.riderLean = lerp(bike.riderLean, leanTarget, Math.min(1, 8 * dt));
 
-    for (let s = 0; s < subSteps; s++) {
-      const cosA = Math.cos(bike.angle);
-      const sinA = Math.sin(bike.angle);
-      const halfWB = bike.wheelBase * 0.5;
-      const localHubY = 18;
+    // Engine RPM for audio
+    const speedRatio = Math.min(1, Math.abs(res.rearVt || bike.vx) / stats.maxSpeed);
+    const rpmTarget = hasFuel ? (input.gas ? (bike.grounded ? 0.4 + 0.7 * speedRatio : 1.15) : 0.12 + 0.3 * speedRatio) : 0;
+    bike.rpm = lerp(bike.rpm, rpmTarget, Math.min(1, 6 * dt));
 
-      // Wheel hub world positions
-      const rearX = bike.x - cosA * halfWB - sinA * localHubY;
-      const rearY = bike.y - sinA * halfWB + cosA * localHubY;
+    // Don't back past the start gate
+    if (bike.x < 70) { bike.x = 70; bike.vx = Math.max(0, bike.vx); }
 
-      const frontX = bike.x + cosA * halfWB - sinA * localHubY;
-      const frontY = bike.y + sinA * halfWB + cosA * localHubY;
-
-      const rearGroundY = getTerrainHeight(rearX);
-      const frontGroundY = getTerrainHeight(frontX);
-
-      const rearPen = (rearY + bike.wheelRadius) - rearGroundY;
-      const frontPen = (frontY + bike.wheelRadius) - frontGroundY;
-
-      const rearGrounded = rearPen > -1.5;
-      const frontGrounded = frontPen > -1.5;
-      bike.grounded = rearGrounded || frontGrounded;
-
-      // Gravity
-      const gravity = 820;
-      bike.vy += gravity * subDt;
-
-      // Fuel consumption
-      const hasFuel = game.fuel > 0;
-      if (hasFuel) {
-        const drainMult = (input.gas || input.brake) ? 1.2 : 0.6;
-        game.fuel = Math.max(0, game.fuel - stats.fuelDrainRate * drainMult * subDt);
-      }
-
-      // Hard penetration prevention so wheels never sink through hills
-      const maxPen = Math.max(rearPen, frontPen);
-      if (maxPen > 14) {
-        const excess = maxPen - 14;
-        bike.y -= excess;
-        if (bike.vy > 0) bike.vy *= 0.35;
-      }
-
-      // Rear Wheel Suspension & Drive Force
-      if (rearPen > 0) {
-        const normR = getTerrainNormal(rearX);
-        bike.rearCompression = Math.min(14, rearPen);
-
-        const relRx = rearX - bike.x;
-        const relRy = rearY - bike.y;
-        const vRx = bike.vx - bike.angularVel * relRy;
-        const vRy = bike.vy + bike.angularVel * relRx;
-        const normalVel = vRx * normR.nx + vRy * normR.ny;
-
-        // Properly scaled spring-damper acceleration
-        const springAccel = Math.max(0, rearPen * stats.springK * 14 - normalVel * stats.damperC * 8);
-        const ax = normR.nx * springAccel;
-        const ay = normR.ny * springAccel;
-
-        bike.vx += ax * subDt;
-        bike.vy += ay * subDt;
-        bike.angularVel += (relRx * ay - relRy * ax) * 0.00022 * subDt;
-
-        // Tangent slope vector
-        const tx = normR.ny;
-        const ty = -normR.nx;
-        const tangentSpeed = bike.vx * tx + bike.vy * ty;
-
-        if (input.gas && hasFuel) {
-          const speedRatio = Math.max(0, 1 - Math.abs(tangentSpeed) / stats.maxSpeed);
-          const drive = stats.accelForce * stats.grip * (0.38 + 0.62 * speedRatio);
-          bike.vx += tx * drive * subDt;
-          bike.vy += ty * drive * subDt;
-          // Controlled wheelie torque
-          bike.angularVel -= 1.65 * subDt;
-          bike.rearWheelSpin += (14 + speedRatio * 12) * subDt;
-
-          if (Math.random() < 0.22) {
-            spawnDirtParticle(
-              rearX - tx * 10,
-              rearGroundY - 2,
-              -tx * (90 + Math.random() * 80),
-              -40 - Math.random() * 60,
-              '#6b533b',
-              3.5
-            );
-          }
-        } else if (input.brake) {
-          const brakeForce = 680 * stats.grip;
-          bike.vx -= tx * brakeForce * subDt;
-          bike.vy -= ty * brakeForce * subDt;
-          bike.angularVel += 1.55 * subDt;
-          bike.rearWheelSpin -= 8 * subDt;
-        } else {
-          bike.vx -= tx * tangentSpeed * 0.45 * subDt;
-          bike.rearWheelSpin += (tangentSpeed / bike.wheelRadius) * subDt;
-        }
-      } else {
-        bike.rearCompression = lerp(bike.rearCompression, 0, 12 * subDt);
-        if (input.gas && hasFuel) bike.rearWheelSpin += 24 * subDt;
-        else bike.rearWheelSpin *= 0.99;
-      }
-
-      // Front Wheel Suspension Force
-      if (frontPen > 0) {
-        const normF = getTerrainNormal(frontX);
-        bike.frontCompression = Math.min(14, frontPen);
-
-        const relFx = frontX - bike.x;
-        const relFy = frontY - bike.y;
-        const vFx = bike.vx - bike.angularVel * relFy;
-        const vFy = bike.vy + bike.angularVel * relFx;
-        const normalVel = vFx * normF.nx + vFy * normF.ny;
-
-        const springAccel = Math.max(0, frontPen * stats.springK * 14 - normalVel * stats.damperC * 8);
-        const ax = normF.nx * springAccel;
-        const ay = normF.ny * springAccel;
-
-        bike.vx += ax * subDt;
-        bike.vy += ay * subDt;
-        bike.angularVel += (relFx * ay - relFy * ax) * 0.00022 * subDt;
-
-        const tx = normF.ny;
-        const ty = -normF.nx;
-        const tangentSpeed = bike.vx * tx + bike.vy * ty;
-        bike.frontWheelSpin += (tangentSpeed / bike.wheelRadius) * subDt;
-
-        if (input.brake) {
-          bike.vx -= tx * 520 * stats.grip * subDt;
-          bike.vy -= ty * 520 * stats.grip * subDt;
-          bike.angularVel += 1.35 * subDt;
-        }
-      } else {
-        bike.frontCompression = lerp(bike.frontCompression, 0, 12 * subDt);
-        bike.frontWheelSpin *= 0.992;
-      }
-
-      // Grounded chassis alignment assist so bike feels planted & predictable on hills
-      if (rearPen > 0 && frontPen > 0) {
-        const groundSlope = Math.atan2(frontGroundY - rearGroundY, frontX - rearX);
-        const angleDiff = Math.atan2(Math.sin(groundSlope - bike.angle), Math.cos(groundSlope - bike.angle));
-        if (Math.abs(angleDiff) < 0.85) {
-          bike.angularVel += angleDiff * 14 * subDt;
-        }
-      }
-
-      // Mid-air pitch control (Backflip / Frontflip)
-      if (!bike.grounded) {
-        bike.airTime += subDt;
-        if (input.gas && hasFuel) {
-          bike.angularVel -= stats.airTorque * subDt;
-        }
-        if (input.brake) {
-          bike.angularVel += stats.airTorque * subDt;
-        }
-        bike.airRotationAccum += bike.angularVel * subDt;
-      } else {
-        // Check completed flips upon landing
-        if (bike.airTime > 0.38) {
-          const fullFlips = Math.floor(Math.abs(bike.airRotationAccum) / (Math.PI * 1.72));
-          if (fullFlips >= 1) {
-            const isBackflip = bike.airRotationAccum < 0;
-            const bonus = fullFlips * 250;
-            game.runCash += bonus;
-            saveData.cash += bonus;
-            persistSave();
-            sound.playStunt();
-            addFloatingText(
-              bike.x,
-              bike.y - 75,
-              `${isBackflip ? 'BACKFLIP' : 'FRONTFLIP'}${fullFlips > 1 ? ' x' + fullFlips : ''}! +$${bonus}`,
-              '#34d399'
-            );
-          } else if (bike.airTime > 1.15) {
-            const airBonus = 100;
-            game.runCash += airBonus;
-            saveData.cash += airBonus;
-            persistSave();
-            sound.playCoin();
-            addFloatingText(bike.x, bike.y - 70, `BIG AIR! +$${airBonus}`, '#60a5fa');
-          }
-        }
-        bike.airTime = 0;
-        bike.airRotationAccum = 0;
-      }
-
-      // Clamp angular velocity & apply smooth damping
-      bike.angularVel = Math.max(-7.5, Math.min(7.5, bike.angularVel));
-      bike.angularVel *= bike.grounded ? 0.92 : 0.985;
-      bike.vx *= 0.998;
-      bike.vy *= 0.999;
-
-      // Integrate position & angle
-      bike.x += bike.vx * subDt;
-      bike.y += bike.vy * subDt;
-      bike.angle += bike.angularVel * subDt;
-
-      // Prevent reversing past start gate
-      if (bike.x < 70) {
-        bike.x = 70;
-        bike.vx = Math.max(0, bike.vx);
-      }
-
-      // Driver Head Impact Check ("Driver Down" rule — disabled during 1.5s spawn grace)
-      if (game.spawnGraceTimer <= 0) {
-        const headLocalX = -6;
-        const headLocalY = -44;
-        const headX = bike.x + cosA * headLocalX - sinA * headLocalY;
-        const headY = bike.y + sinA * headLocalX + cosA * headLocalY;
-        const headGroundY = getTerrainHeight(headX);
-
-        const normAngle = Math.atan2(Math.sin(bike.angle), Math.cos(bike.angle));
-        if (headY + 6 >= headGroundY && Math.abs(normAngle) > 1.85) {
-          triggerGameOver('DRIVER DOWN', 'You flipped the enduro on the pine ridge.');
-          return;
-        }
+    // ---- Driver-down check (head touches the ground) ----
+    if (game.spawnGraceTimer <= 0) {
+      const cosA = Math.cos(bike.angle), sinA = Math.sin(bike.angle);
+      const headX = bike.x + cosA * -6 - sinA * -44;
+      const headY = bike.y + sinA * -6 + cosA * -44;
+      if (headY + 6 >= getTerrainHeight(headX)) {
+        triggerGameOver('DRIVER DOWN', 'You flipped the enduro on the pine ridge.');
+        return;
       }
     }
 
-    // Check Out-of-Fuel Stall Condition
+    // ---- Out-of-fuel stall ----
     if (game.fuel <= 0) {
       if (Math.abs(bike.vx) < 28 && bike.grounded) {
         game.outOfFuelTimer += dt;
@@ -1467,24 +1431,62 @@
           triggerGameOver('OUT OF FUEL', 'Your tank ran dry deep in the forest.');
           return;
         }
-      } else {
-        game.outOfFuelTimer = 0;
-      }
+      } else game.outOfFuelTimer = 0;
     }
 
-    // Smooth Look-Ahead Camera
+    // ---- Distance, best, pickups, world streaming ----
+    game.distanceMeters = Math.max(game.distanceMeters, Math.floor((bike.x - 120) / 25));
+    if (game.distanceMeters > saveData.bestDistance) saveData.bestDistance = game.distanceMeters;
+
+    collectPickups();
+    populateWorldAhead(bike.x + 2500);
+    game.pickups = game.pickups.filter(p => !p.collected && p.x > bike.x - 900);
+
+    // ---- Camera ----
     const lookAheadX = Math.min(240, Math.max(90, bike.vx * 0.34));
     const targetCamX = bike.x + lookAheadX;
     const targetCamY = bike.y - viewH * 0.06 + Math.min(80, Math.max(-90, bike.vy * 0.14));
-    game.cameraX = lerp(game.cameraX, targetCamX, 6.5 * dt);
-    game.cameraY = lerp(game.cameraY, targetCamY, 5.5 * dt);
-
-    // Dynamic zoom out slightly at high speed or big air
+    game.cameraX = lerp(game.cameraX, targetCamX, Math.min(1, 6.5 * dt));
+    game.cameraY = lerp(game.cameraY, targetCamY, Math.min(1, 5.5 * dt));
     const targetZoom = Math.max(0.78, Math.min(1.02, 1.0 - Math.abs(bike.vx) / 3600 - (bike.grounded ? 0 : 0.04)));
-    game.cameraZoom = lerp(game.cameraZoom, targetZoom, 3 * dt);
+    game.cameraZoom = lerp(game.cameraZoom, targetZoom, Math.min(1, 3 * dt));
 
     updateParticles(dt);
     updateHUD();
+  }
+
+  // Coin & fuel pickup collision (tested against chassis + both wheel hubs)
+  function collectPickups() {
+    const c = Math.cos(bike.angle), s = Math.sin(bike.angle);
+    const pts = [
+      [bike.x, bike.y],
+      [bike.x - c * 38 - s * 10, bike.y - s * 38 + c * 10],
+      [bike.x + c * 38 - s * 10, bike.y + s * 38 + c * 10]
+    ];
+    for (let i = 0; i < game.pickups.length; i++) {
+      const p = game.pickups[i];
+      if (p.collected || Math.abs(p.x - bike.x) > 90) continue;
+      const reach = (p.type === 'fuel' ? 17 : 14) + 22;
+      let hit = false;
+      for (let k = 0; k < pts.length; k++) {
+        if (Math.hypot(p.x - pts[k][0], p.y - pts[k][1]) < reach) { hit = true; break; }
+      }
+      if (!hit) continue;
+      p.collected = true;
+      if (p.type === 'coin') {
+        game.runCash += p.value;
+        saveData.cash += p.value;
+        persistSave();
+        sound.playCoin();
+        addFloatingText(p.x, p.y - 18, `+$${p.value}`, '#fbbf24');
+        for (let n = 0; n < 5; n++) spawnDirtParticle(p.x, p.y, (Math.random() - 0.5) * 140, -60 - Math.random() * 80, '#fcd34d', 2.5);
+      } else {
+        game.fuel = Math.min(game.maxFuel, game.fuel + game.maxFuel * 0.65);
+        game.outOfFuelTimer = 0;
+        sound.playFuel();
+        addFloatingText(p.x, p.y - 24, 'FUEL +65%', '#f87171');
+      }
+    }
   }
 
   function updateAtmosphere(dt) {
@@ -1552,6 +1554,7 @@
     document.getElementById('brakePedal').classList.remove('active');
 
     sound.playCrash();
+    if (game.distanceMeters > saveData.bestDistance) saveData.bestDistance = game.distanceMeters;
     persistSave();
 
     document.getElementById('gameOverBadge').textContent = badge;
